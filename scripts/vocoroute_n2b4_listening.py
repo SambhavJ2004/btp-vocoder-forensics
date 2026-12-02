@@ -45,21 +45,20 @@ def panel_order(rows, seed):
             for i, row in enumerate(ordered)]
 
 
-def _clip_inventory(training, metrics, rows, condition):
-    file = "listening/best-key.json"
+def _clip_inventory(training, metrics, rows, condition, *, stage="best"):
+    file = f"listening/{stage}-key.json"
     key = read_pinned_json(training / file, metrics["listening_keys_sha256"][file])
     if len(key) != 2 * len(rows):
-        raise ValueError("wrong number of clips in the best listening panel")
+        raise ValueError("wrong number of clips in the listening panel")
     result = {}
+    filenames = {f"pair-{i:02d}-{side}.wav" for i in range(1, len(rows) + 1) for side in "ab"}
     for name, clip in key.items():
-        if Path(name).name != name or name not in {
-            f"pair-{i:02d}-{side}.wav" for i in range(1, 13) for side in "ab"
-        }:
+        if name not in filenames:
             raise ValueError("unexpected listening filename")
         uid = clip["utterance_id"]
         if uid not in rows or clip["speaker_id"] != rows[uid].speaker_id:
             raise ValueError("listening artifact is outside the frozen panel")
-        path = training / "listening/best" / name
+        path = training / "listening" / stage / name
         digest = sha256_file(path)
         if digest != clip["sha256"]:
             raise ValueError("listening WAV SHA-256 mismatch")
@@ -78,6 +77,8 @@ def _clip_inventory(training, metrics, rows, condition):
         if key_name in result:
             raise ValueError("duplicate listening artifact condition")
         result[key_name] = (path, digest)
+    if set(result) != {(uid, label) for uid in rows for label in ("reference", condition)}:
+        raise ValueError("listening stage lacks an approved reference/reconstruction pair")
     return result
 
 

@@ -98,8 +98,8 @@ def pilot_protocol(manifest: GeneratorManifest, config) -> dict:
     }
 
 
-def attachment_pins(manifest: GeneratorManifest) -> dict[str, str]:
-    files = dict(PILOT_METADATA)
+def attachment_pins(manifest: GeneratorManifest, *, metadata=None) -> dict[str, str]:
+    files = dict(PILOT_METADATA if metadata is None else metadata)
     for role in (TRAIN_ROLE, DEV_ROLE):
         for row in manifest.examples(role):
             if row.resample_steps and (
@@ -111,18 +111,19 @@ def attachment_pins(manifest: GeneratorManifest) -> dict[str, str]:
     return files
 
 
-def prepare_attachment(source: Path, output: Path) -> dict:
+def prepare_attachment(source: Path, output: Path, *, release="pilot", metadata=None) -> dict:
     """Project only pinned files from the saved N2B.0 output, on the same host."""
     from .training_data import load_manifest
 
-    pilot = source / "pilot"
-    manifest = load_manifest(pilot / "manifest.json", PILOT_MANIFEST)
-    pins = attachment_pins(manifest)
+    release_root = source / release
+    digest = PILOT_MANIFEST if metadata is None else metadata["manifest.json"]
+    manifest = load_manifest(release_root / "manifest.json", digest)
+    pins = attachment_pins(manifest, metadata=metadata)
     output = output.resolve()
     if output.exists() or output.is_relative_to(source.resolve()):
         raise ValueError("pilot projection requires a fresh output outside the source")
     source_files = {
-        name: (source if name == "freeze.json" else pilot) / name for name in pins
+        name: (source if name == "freeze.json" else release_root) / name for name in pins
     }
     for name, path in source_files.items():
         if (
@@ -137,7 +138,7 @@ def prepare_attachment(source: Path, output: Path) -> dict:
         shutil.copyfile(source_file, target)
         if sha256_file(target) != pins[name]:
             raise ValueError(f"pilot projection copy SHA-256 mismatch: {name}")
-    validate_attachment(output, manifest)
+    validate_attachment(output, manifest, metadata=metadata)
     return {
         "files": len(pins),
         "bytes": sum((output / name).stat().st_size for name in pins),
@@ -145,8 +146,8 @@ def prepare_attachment(source: Path, output: Path) -> dict:
     }
 
 
-def validate_attachment(root: Path, manifest: GeneratorManifest) -> None:
-    expected = attachment_pins(manifest)
+def validate_attachment(root: Path, manifest: GeneratorManifest, *, metadata=None) -> None:
+    expected = attachment_pins(manifest, metadata=metadata)
     files = set()
     for path in root.rglob("*"):
         if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
@@ -155,7 +156,7 @@ def validate_attachment(root: Path, manifest: GeneratorManifest) -> None:
             files.add(path.relative_to(root).as_posix())
     if files != expected.keys():
         raise ValueError("pilot attachment inventory disagrees with the exact train/dev projection")
-    for name, digest in PILOT_METADATA.items():
+    for name, digest in (PILOT_METADATA if metadata is None else metadata).items():
         if sha256_file(root / name) != digest:
             raise ValueError(f"pilot metadata SHA-256 mismatch: {name}")
 

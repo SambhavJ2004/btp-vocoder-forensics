@@ -78,6 +78,7 @@ def _validate_spec(spec: dict) -> None:
     _mount_spec(spec["code"], set())
     _mount_spec(spec["data"], {"receipt_sha256"})
     mounts = [spec["code"], spec["data"]]
+    expanded = False
     if spec["resume"] is not None:
         _mount_spec(spec["resume"], {"checkpoint", "receipt_sha256"})
         mounts.append(spec["resume"])
@@ -91,17 +92,28 @@ def _validate_spec(spec: dict) -> None:
             or not isinstance(fine, dict)
             or set(fine) != {"protocol", "sha256", "anchor"}
             or not isinstance(fine["protocol"], dict)
-            or fine["protocol"].get("schema") != SCHEMA
             or fine["protocol"].get("arm") not in ARM_NAMES
             or protocol_digest(fine["protocol"]) != fine["sha256"]
         ):
             raise ValueError("invalid N2B.4 fine-tuning specification")
         anchor = fine["anchor"]
         _mount_spec(anchor, {"receipt_sha256"})
-        if (anchor["ref"], anchor["version"], anchor["receipt_sha256"]) != (
-            ANCHOR_DATASET, 1, ANCHOR_RECEIPT,
-        ):
-            raise ValueError("fine-tuning requires the pinned epoch-19 anchor mount")
+        anchor_identity = (anchor["ref"], anchor["version"], anchor["receipt_sha256"])
+        if fine["protocol"].get("schema") == SCHEMA:
+            if anchor_identity != (ANCHOR_DATASET, 1, ANCHOR_RECEIPT):
+                raise ValueError("fine-tuning requires the pinned epoch-19 anchor mount")
+        else:
+            from vocoroute import expanded as n2b5
+
+            expanded = fine["protocol"].get("schema") == n2b5.SCHEMA
+            if not expanded or fine["protocol"]["arm"] != "D":
+                raise ValueError("invalid expanded fine-tuning specification")
+            if anchor_identity != (n2b5.ANCHOR_REF, 1, n2b5.ANCHOR_RECEIPT):
+                raise ValueError("expanded training requires the pinned Arm D anchor mount")
+            if (spec["data"]["ref"], spec["data"]["version"], spec["data"]["receipt_sha256"]) != (
+                n2b5.DATA_REF, 1, n2b5.METADATA["dataset-receipt.json"],
+            ):
+                raise ValueError("invalid frozen expanded attachment identity")
         mounts.append(anchor)
     for key in ("ref", "mount"):
         if len({mount[key] for mount in mounts}) != len(mounts):
@@ -115,7 +127,7 @@ def _validate_spec(spec: dict) -> None:
         or not all(isinstance(value, str) and value.strip() for value in runtime.values())
     ):
         raise ValueError("pin Python, audio libraries, Torch builds and CUDA build")
-    if "pilot" in spec or "fine_tune" in spec:
+    if not expanded and ("pilot" in spec or "fine_tune" in spec):
         from vocoroute.pilot_diagnostics import (
             PILOT_DATA_REF,
             PILOT_METADATA,
@@ -143,6 +155,7 @@ def _validate_spec(spec: dict) -> None:
 
 def stage_vocoroute_plan(sha: str, spec_path: Path, config_path: Path, output: Path) -> dict:
     """Prepare a private kernel and code snapshot locally. Make no Kaggle calls."""
+    from vocoroute import expanded as n2b5
     from vocoroute.training_config import BUDGET_CONFIG_SCHEMA, load_training_config, parse_json
 
     if output.exists() or not re.fullmatch(r"[0-9a-f]{7,40}", sha):
@@ -160,6 +173,11 @@ def stage_vocoroute_plan(sha: str, spec_path: Path, config_path: Path, output: P
     pilot = spec.get("pilot") or fine
     if pilot and pilot["protocol"].get("training_config_sha256") != config.sha256:
         raise ValueError("pilot protocol and configuration digest disagree")
+    expanded = bool(fine and fine["protocol"]["schema"] == n2b5.SCHEMA)
+    if expanded and config != n2b5.expanded_config():
+        raise ValueError("expanded RECORD staging requires the exact frozen config")
+    if config.manifest_sha256 == n2b5.MANIFEST and not expanded:
+        raise ValueError("expanded RECORD staging requires the frozen fine-tuning protocol")
     output.mkdir(parents=True, exist_ok=False)
     snapshot = stage_snapshot(output / "code", mode=RECORD, sha=sha)
     archive_path = output / "code" / snapshot.archive
@@ -179,8 +197,10 @@ def stage_vocoroute_plan(sha: str, spec_path: Path, config_path: Path, output: P
                 f"{SNAPSHOT_ROOT_IN_ZIP}/src/vocoroute/{name}"
                 for name in ("fine_tune.py", "fine_tune_losses.py")
             )
+        if expanded:
+            required.add(f"{SNAPSHOT_ROOT_IN_ZIP}/src/vocoroute/expanded.py")
         if not required <= set(source.namelist()):
-            experiment = "N2B.3 pilot" if pilot else "N2K"
+            experiment = "N2B.5 expanded" if expanded else ("N2B.3 pilot" if pilot else "N2K")
             raise ValueError(f"the specified commit does not contain {experiment} training support")
     plan = {
         "spec": spec,

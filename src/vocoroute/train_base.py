@@ -487,6 +487,8 @@ def _default_config(device: str | None) -> TrainingConfig:
 
 
 def _prepare_run(args: argparse.Namespace, config: TrainingConfig) -> dict:
+    from .expanded import MANIFEST as EXPANDED_MANIFEST
+
     if args.device is not None and args.device != config.device:
         raise ValueError("--device must match the pinned training configuration")
     if (args.resume is None) != (args.resume_receipt_sha256 is None):
@@ -499,6 +501,8 @@ def _prepare_run(args: argparse.Namespace, config: TrainingConfig) -> dict:
         raise ValueError("resume and per-attempt budget require --train with a v2 config")
     if args.train and (args.config is None or args.out_dir is None):
         raise ValueError("training requires explicit --config and a fresh --out-dir")
+    if args.train and config.manifest_sha256 == EXPANDED_MANIFEST and not args.fine_tune_protocol:
+        raise ValueError("expanded training requires the frozen fine-tuning protocol and Arm D")
     if args.dry_run and args.out_dir is not None:
         raise ValueError("dry-run has no output directory")
     if args.pilot_protocol is not None and (
@@ -544,20 +548,40 @@ def _ready_run(args: argparse.Namespace, config: TrainingConfig, device: torch.d
             from .training_config import canonical_json, parse_json
 
             document = parse_json(args.fine_tune_protocol.read_bytes())
-            if config != fine_tune_config() or canonical_json(document) != canonical_json(
-                fine_tune_protocol(manifest, document.get("arm"))
-            ):
-                raise ValueError("fine-tuning protocol or configuration disagrees")
             started = (
                 time.monotonic() if args.attempt_started_at is None else args.attempt_started_at
             )
             args.attempt_started_at = started
-            fine_tune = FineTune(
-                document, args.fine_tune_anchor, started + config.wall_time_seconds
-            )
-            if args.resume is not None:
-                load_anchor(fine_tune.anchor)
-            validate_attachment(args.data_root, manifest)
+            if config.manifest_sha256 == fine_tune_config().manifest_sha256:
+                if config != fine_tune_config() or canonical_json(document) != canonical_json(
+                    fine_tune_protocol(manifest, document.get("arm"))
+                ):
+                    raise ValueError("fine-tuning protocol or configuration disagrees")
+                fine_tune = FineTune(
+                    document, args.fine_tune_anchor, started + config.wall_time_seconds
+                )
+                if args.resume is not None:
+                    load_anchor(fine_tune.anchor)
+                validate_attachment(args.data_root, manifest)
+            else:
+                from .expanded import (
+                    ExpandedFineTune,
+                    expanded_config,
+                    expanded_protocol,
+                    load_expanded_anchor,
+                    validate_expanded_attachment,
+                )
+
+                if config != expanded_config() or canonical_json(document) != canonical_json(
+                    expanded_protocol(manifest)
+                ):
+                    raise ValueError("expanded protocol or configuration disagrees")
+                fine_tune = ExpandedFineTune(
+                    document, args.fine_tune_anchor, started + config.wall_time_seconds
+                )
+                if args.resume is not None:
+                    load_expanded_anchor(fine_tune.anchor)
+                validate_expanded_attachment(args.data_root, manifest)
         audio = TrainingAudio(manifest, args.data_root)
         if args.train:
             output = args.out_dir.resolve()
