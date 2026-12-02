@@ -222,7 +222,7 @@ def save_base_checkpoint(
 
 
 def load_base_checkpoint(
-    directory: Path, config: TrainingConfig, *, receipt_sha256: str
+    directory: Path, config: TrainingConfig, *, receipt_sha256: str, allow_crlf_archive=False
 ) -> tuple[SpectralBackbone, dict]:
     """Verify both content pins, provenance schema, and weight compatibility."""
     raw = (directory / RECEIPT_FILE).read_bytes()
@@ -232,7 +232,12 @@ def load_base_checkpoint(
     _validate_receipt(receipt, config)
     code = receipt["run"]["source_sha256"]
     for filename in ("model.py", "spectral.py"):
-        if sha256_file(Path(__file__).with_name(filename)) != code[f"vocoroute/{filename}"]:
+        current = Path(__file__).with_name(filename).read_bytes()
+        expected = code[f"vocoroute/{filename}"]
+        same = hashlib.sha256(current).hexdigest() == expected
+        if not same and allow_crlf_archive and b"\r" not in current:
+            same = hashlib.sha256(current.replace(b"\n", b"\r\n")).hexdigest() == expected
+        if not same:
             raise ValueError(f"checkpoint backbone or frontend source differs: {filename}")
     payload = (directory / WEIGHTS_FILE).read_bytes()
     if hashlib.sha256(payload).hexdigest() != receipt["weights_sha256"]:

@@ -61,7 +61,7 @@ def _mount_spec(document: dict, fields: set[str]) -> None:
 def _validate_spec(spec: dict) -> None:
     if (
         not isinstance(spec, dict)
-        or set(spec) - {"pilot"}
+        or set(spec) - {"pilot", "fine_tune"}
         != {
             "schema",
             "title",
@@ -81,6 +81,28 @@ def _validate_spec(spec: dict) -> None:
     if spec["resume"] is not None:
         _mount_spec(spec["resume"], {"checkpoint", "receipt_sha256"})
         mounts.append(spec["resume"])
+    if "fine_tune" in spec:
+        from vocoroute.fine_tune import ANCHOR_DATASET, ANCHOR_RECEIPT, ARM_NAMES, SCHEMA
+        from vocoroute.pilot_diagnostics import protocol_digest
+
+        fine = spec["fine_tune"]
+        if (
+            "pilot" in spec
+            or not isinstance(fine, dict)
+            or set(fine) != {"protocol", "sha256", "anchor"}
+            or not isinstance(fine["protocol"], dict)
+            or fine["protocol"].get("schema") != SCHEMA
+            or fine["protocol"].get("arm") not in ARM_NAMES
+            or protocol_digest(fine["protocol"]) != fine["sha256"]
+        ):
+            raise ValueError("invalid N2B.4 fine-tuning specification")
+        anchor = fine["anchor"]
+        _mount_spec(anchor, {"receipt_sha256"})
+        if (anchor["ref"], anchor["version"], anchor["receipt_sha256"]) != (
+            ANCHOR_DATASET, 1, ANCHOR_RECEIPT,
+        ):
+            raise ValueError("fine-tuning requires the pinned epoch-19 anchor mount")
+        mounts.append(anchor)
     for key in ("ref", "mount"):
         if len({mount[key] for mount in mounts}) != len(mounts):
             raise ValueError("code, train/dev, and resume must have distinct sources")
@@ -93,7 +115,7 @@ def _validate_spec(spec: dict) -> None:
         or not all(isinstance(value, str) and value.strip() for value in runtime.values())
     ):
         raise ValueError("pin Python, audio libraries, Torch builds and CUDA build")
-    if "pilot" in spec:
+    if "pilot" in spec or "fine_tune" in spec:
         from vocoroute.pilot_diagnostics import (
             PILOT_DATA_REF,
             PILOT_METADATA,
@@ -101,6 +123,13 @@ def _validate_spec(spec: dict) -> None:
             protocol_digest,
         )
 
+        if (
+            spec["data"]["ref"] != PILOT_DATA_REF
+            or spec["data"]["version"] != 1
+            or spec["data"]["receipt_sha256"] != PILOT_METADATA["dataset-receipt.json"]
+        ):
+            raise ValueError("invalid frozen pilot attachment identity")
+    if "pilot" in spec:
         pilot = spec["pilot"]
         if (
             not isinstance(pilot, dict)
@@ -108,9 +137,6 @@ def _validate_spec(spec: dict) -> None:
             or not isinstance(pilot["protocol"], dict)
             or pilot["protocol"].get("schema") != PILOT_SCHEMA
             or protocol_digest(pilot["protocol"]) != pilot["sha256"]
-            or spec["data"]["ref"] != PILOT_DATA_REF
-            or spec["data"]["version"] != 1
-            or spec["data"]["receipt_sha256"] != PILOT_METADATA["dataset-receipt.json"]
         ):
             raise ValueError("invalid pilot protocol or frozen attachment identity")
 
@@ -130,7 +156,8 @@ def stage_vocoroute_plan(sha: str, spec_path: Path, config_path: Path, output: P
         or not config.manifest_sha256
     ):
         raise ValueError("Kaggle training requires a CUDA v2 config and frozen manifest pin")
-    pilot = spec.get("pilot")
+    fine = spec.get("fine_tune")
+    pilot = spec.get("pilot") or fine
     if pilot and pilot["protocol"].get("training_config_sha256") != config.sha256:
         raise ValueError("pilot protocol and configuration digest disagree")
     output.mkdir(parents=True, exist_ok=False)
@@ -147,6 +174,11 @@ def stage_vocoroute_plan(sha: str, spec_path: Path, config_path: Path, output: P
         }
         if pilot:
             required.add(f"{SNAPSHOT_ROOT_IN_ZIP}/src/vocoroute/pilot_diagnostics.py")
+        if fine:
+            required.update(
+                f"{SNAPSHOT_ROOT_IN_ZIP}/src/vocoroute/{name}"
+                for name in ("fine_tune.py", "fine_tune_losses.py")
+            )
         if not required <= set(source.namelist()):
             experiment = "N2B.3 pilot" if pilot else "N2K"
             raise ValueError(f"the specified commit does not contain {experiment} training support")
@@ -164,6 +196,8 @@ def stage_vocoroute_plan(sha: str, spec_path: Path, config_path: Path, output: P
         KernelSpec(slug, spec["title"], (), 0, gpu=True), username=username, code_file="train.py"
     )
     sources = [spec[label]["ref"] for label in ("code", "data", "resume") if spec[label]]
+    if fine:
+        sources.append(fine["anchor"]["ref"])
     metadata.update(kernel_type="script", enable_internet="false", dataset_sources=sources)
     if pilot:
         metadata["machine_shape"] = "NvidiaTeslaT4"
@@ -230,6 +264,8 @@ def _verify_pilot_mounts(spec: dict, inputs: Path, plan: dict) -> None:
         for name in ("code", "data", "resume")
         if spec[name] is not None
     }
+    if "fine_tune" in spec:
+        mounts["anchor"] = _under(inputs, spec["fine_tune"]["anchor"]["mount"])
     sources = list(mounts.values())
     if any(a.is_relative_to(b) for i, a in enumerate(sources)
            for j, b in enumerate(sources) if i != j):
@@ -260,6 +296,10 @@ def _verify_pilot_mounts(spec: dict, inputs: Path, plan: dict) -> None:
         expected = {checkpoint / "resume.json", checkpoint / "training.pt"}
         if {path for path in mounts["resume"].rglob("*") if path.is_file()} != expected:
             raise ValueError("the pilot resume mount must contain only the pinned checkpoint")
+    if "anchor" in mounts and {path.name for path in mounts["anchor"].iterdir()} != {
+        "checkpoint.json", "base.pt",
+    }:
+        raise ValueError("the fine-tuning anchor mount must contain only the inference bundle")
 
 
 def run_kernel_plan(
@@ -288,7 +328,8 @@ def run_kernel_plan(
     if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
         raise RuntimeError("Kaggle training requires visible CUDA device 0")
     _write_json(output / "runtime.json", actual)
-    pilot = plan["spec"].get("pilot")
+    fine = plan["spec"].get("fine_tune")
+    pilot = plan["spec"].get("pilot") or fine
     if pilot:
         visible = [torch.cuda.get_device_name(index) for index in range(torch.cuda.device_count())]
         _write_json(output / "pilot-devices.json", {"visible": visible, "training": "cuda:0"})
@@ -328,7 +369,13 @@ def run_kernel_plan(
     if pilot:
         protocol = output / "pilot-protocol.json"
         protocol.write_bytes(canonical_json(pilot["protocol"]) + b"\n")
-        command.extend(("--pilot-protocol", str(protocol)))
+        if fine:
+            anchor = _under(inputs, fine["anchor"]["mount"])
+            command.extend((
+                "--fine-tune-protocol", str(protocol), "--fine-tune-anchor", str(anchor),
+            ))
+        else:
+            command.extend(("--pilot-protocol", str(protocol)))
         if started_at is not None:
             command.extend(("--attempt-started-at", str(started_at)))
     resume = plan["spec"]["resume"]
@@ -353,6 +400,11 @@ def run_kernel_plan(
             pilot_metrics_sha256=result["pilot_metrics_sha256"],
             best_checkpoint_receipt_sha256=result.get("checkpoint_receipt_sha256"),
         )
+        if fine:
+            record.update(
+                arm=fine["protocol"]["arm"],
+                anchor_metrics_sha256=result.get("anchor_metrics_sha256"),
+            )
     return record
 
 
@@ -410,7 +462,7 @@ try:
             raise ValueError("attached source tree digest mismatch")
         sys.path.insert(0, str(source / "src"))
         from experiments.vocoroute_kaggle import run_kernel_plan
-        if "pilot" in plan["spec"]:
+        if "pilot" in plan["spec"] or "fine_tune" in plan["spec"]:
             receipt.update(run_kernel_plan(plan, source, inputs, output, started_at=started_at))
         else:
             receipt.update(run_kernel_plan(plan, source, inputs, output))

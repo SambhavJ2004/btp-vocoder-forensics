@@ -34,6 +34,7 @@ from .training_data import (
     TrainingExample,
     load_manifest,
     prepare_example,
+    sha256_file,
 )
 from .training_device import accelerator_record, training_runtime
 from .training_resume import Progress, read_resume, write_resume
@@ -77,10 +78,15 @@ def _training_parts(config: TrainingConfig, device: torch.device):
     return model, optimizer, scheduler
 
 
-def _train_example(model, optimizer, waveform: Tensor, uid: str, *, record=None) -> float:
+def _train_example(
+    model, optimizer, waveform: Tensor, uid: str, *, record=None, objective=None
+) -> float:
     optimizer.zero_grad(set_to_none=True)
-    terms = model(waveform)
-    loss = terms.total
+    if objective is None:
+        terms = model(waveform)
+        loss, extra = terms.total, {}
+    else:
+        terms, loss, extra = objective(model, waveform)
     if not torch.isfinite(loss):
         raise ValueError(f"nonfinite training loss for {uid}")
     loss.backward()
@@ -92,7 +98,13 @@ def _train_example(model, optimizer, waveform: Tensor, uid: str, *, record=None)
     if record is not None:
         from .pilot_diagnostics import loss_metrics
 
-        record.append(loss_metrics(terms))
+        metrics = loss_metrics(terms)
+        if extra:
+            measured = torch.stack(tuple(extra.values())).detach().cpu().tolist()
+            if not all(map(math.isfinite, measured)):
+                raise ValueError(f"nonfinite auxiliary objective for {uid}")
+            metrics.update(zip(extra, measured, strict=True))
+        record.append(metrics)
     optimizer.step()
     return loss.item()
 
@@ -196,6 +208,7 @@ def _run_budgeted(
     attempt_updates: int | None,
     pilot_protocol: dict | None = None,
     started_at: float | None = None,
+    fine_tune=None,
 ) -> dict:
     start = time.monotonic() if started_at is None else started_at
     audio.validate_headers()
@@ -205,13 +218,23 @@ def _run_budgeted(
     dev = manifest.examples(DEV_ROLE)
     progress, best = Progress(), None
     pilot = None
-    if pilot_protocol is not None:
+    train_objective = None
+    if fine_tune is not None and pilot_protocol is not None:
+        raise ValueError("fine-tuning and the historical pilot are separate protocols")
+    if pilot_protocol is not None or fine_tune is not None:
         from .pilot_diagnostics import PilotDiagnostics, protocol_digest
 
-        pilot = PilotDiagnostics(pilot_protocol, manifest, config, audio, output)
+        if fine_tune is None:
+            pilot = PilotDiagnostics(pilot_protocol, manifest, config, audio, output)
+        else:
+            pilot = fine_tune.diagnostics(manifest, config, audio, output)
+            pilot_protocol = fine_tune.document
+            train_objective = fine_tune.train_objective
         run["pilot_protocol_sha256"] = protocol_digest(pilot_protocol)
         progress.pilot = {"train": [], "dev": [], "epochs": []}
     if resume is None:
+        if fine_tune is not None:
+            fine_tune.initialize(model.backbone)
         random.seed(config.seed)
         torch.random.default_generator.manual_seed(config.seed)
         if device.type == "cuda":
@@ -283,6 +306,9 @@ def _run_budgeted(
             ):
                 model.eval()
                 pilot.render(model, "initialization")
+                anchor_metrics = output / "anchor-metrics.json"
+                if fine_tune is not None and anchor_metrics.is_file():
+                    record["anchor_metrics_sha256"] = sha256_file(anchor_metrics)
             while len(progress.history) < config.epochs:
                 epoch = len(progress.history) + 1
                 train = manifest.examples(TRAIN_ROLE, seed=config.seed, epoch=epoch)
@@ -300,6 +326,8 @@ def _run_budgeted(
                         break
                     model.train()
                     track = {"record": progress.pilot["train"]} if pilot else {}
+                    if train_objective is not None:
+                        track["objective"] = train_objective
                     value = _train_example(
                         model, optimizer, audio.waveform(row), row.utterance_id, **track
                     )
@@ -352,9 +380,10 @@ def _run_budgeted(
                         progress.dev_losses.clear()
                         if pilot:
                             pilot.finish_epoch(epoch, progress.pilot)
-                            if epoch in pilot.epochs:
+                            if fine_tune is not None or epoch in pilot.epochs:
                                 # Persist the completed epoch before writing its listening files.
                                 checkpoint()
+                            if epoch in pilot.epochs:
                                 pilot.render(model, f"epoch-{epoch:02d}")
                         reason = "max_epochs"
                         continue
@@ -419,6 +448,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--resume-receipt-sha256")
     parser.add_argument("--attempt-updates", type=int)
     parser.add_argument("--pilot-protocol", type=Path)
+    parser.add_argument("--fine-tune-protocol", type=Path)
+    parser.add_argument("--fine-tune-anchor", type=Path)
     parser.add_argument("--attempt-started-at", type=float)
     args = parser.parse_args(argv)
 
@@ -474,8 +505,16 @@ def _prepare_run(args: argparse.Namespace, config: TrainingConfig) -> dict:
         not args.train or args.config is None or config.schema != BUDGET_CONFIG_SCHEMA
     ):
         raise ValueError("pilot protocol requires explicit v2 training configuration")
+    if (args.fine_tune_protocol is None) != (args.fine_tune_anchor is None) or (
+        args.fine_tune_protocol is not None and (
+            args.pilot_protocol is not None
+            or not args.train or args.config is None or config.schema != BUDGET_CONFIG_SCHEMA
+        )
+    ):
+        raise ValueError("fine-tuning requires an explicit v2 config, protocol and anchor")
     if args.attempt_started_at is not None and (
-        args.pilot_protocol is None or not 0 <= args.attempt_started_at <= time.monotonic()
+        (args.pilot_protocol is None and args.fine_tune_protocol is None)
+        or not 0 <= args.attempt_started_at <= time.monotonic()
     ):
         raise ValueError("invalid pilot monotonic attempt start")
     with training_runtime(config.device) as device:
@@ -490,6 +529,7 @@ def _ready_run(args: argparse.Namespace, config: TrainingConfig, device: torch.d
             raise ValueError("real data needs --manifest, --data-root, and an approved config pin")
         manifest = load_manifest(args.manifest, config.manifest_sha256)
         pilot = None
+        fine_tune = None
         if args.pilot_protocol is not None:
             from .pilot_diagnostics import pilot_protocol, validate_attachment
             from .training_config import parse_json
@@ -497,6 +537,26 @@ def _ready_run(args: argparse.Namespace, config: TrainingConfig, device: torch.d
             pilot = parse_json(args.pilot_protocol.read_bytes())
             if pilot != pilot_protocol(manifest, config):
                 raise ValueError("pilot protocol or fixed listening panel disagrees")
+            validate_attachment(args.data_root, manifest)
+        if args.fine_tune_protocol is not None:
+            from .fine_tune import FineTune, fine_tune_config, fine_tune_protocol, load_anchor
+            from .pilot_diagnostics import validate_attachment
+            from .training_config import canonical_json, parse_json
+
+            document = parse_json(args.fine_tune_protocol.read_bytes())
+            if config != fine_tune_config() or canonical_json(document) != canonical_json(
+                fine_tune_protocol(manifest, document.get("arm"))
+            ):
+                raise ValueError("fine-tuning protocol or configuration disagrees")
+            started = (
+                time.monotonic() if args.attempt_started_at is None else args.attempt_started_at
+            )
+            args.attempt_started_at = started
+            fine_tune = FineTune(
+                document, args.fine_tune_anchor, started + config.wall_time_seconds
+            )
+            if args.resume is not None:
+                load_anchor(fine_tune.anchor)
             validate_attachment(args.data_root, manifest)
         audio = TrainingAudio(manifest, args.data_root)
         if args.train:
@@ -520,6 +580,7 @@ def _ready_run(args: argparse.Namespace, config: TrainingConfig, device: torch.d
                             attempt_updates=args.attempt_updates,
                             pilot_protocol=pilot,
                             started_at=args.attempt_started_at,
+                            fine_tune=fine_tune,
                         )
                 finally:
                     random.setstate(rng)
