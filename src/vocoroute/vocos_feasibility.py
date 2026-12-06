@@ -609,10 +609,7 @@ def benchmark(condition: str, native: Path, model_dir: Path, output: Path) -> No
     import psutil
 
     frontend = SpectralFrontend()
-    input_name = "reference_24k" if condition == "vocos" else "reference"
-    inputs = {
-        uid: batch(np.load(native / uid / f"{input_name}.npy", allow_pickle=False)) for uid in PANEL
-    }
+    inputs = benchmark_inputs(condition, native)
     process = psutil.Process()
     memory_before_load = process.memory_info().rss
     start = time.perf_counter()
@@ -677,6 +674,19 @@ def benchmark(condition: str, native: Path, model_dir: Path, output: Path) -> No
             "parameters": sum(p.numel() for p in model.parameters()),
         },
     )
+
+
+def benchmark_inputs(condition: str, native: Path) -> dict:
+    from .vocos_listening import load_pair, load_parent
+
+    if condition not in CONDITIONS[1:] or native.name != "native":
+        raise ValueError("benchmark needs a model condition and the approved native release")
+    parent = native.parent
+    receipt, records, metadata = load_parent(parent)
+    label = "reference_24k" if condition == "vocos" else "reference"
+    return {
+        uid: batch(load_pair(parent, receipt, records[uid], metadata[uid])[label]) for uid in PANEL
+    }
 
 
 def main() -> None:

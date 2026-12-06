@@ -1,5 +1,7 @@
 """Native 24 kHz spectral interface to the pinned Vocos mel release."""
 
+import hashlib
+import io
 from importlib.metadata import version
 from pathlib import Path
 
@@ -8,7 +10,6 @@ from torch import Tensor, nn
 
 from .model import Synthesis
 from .refinement import SelectiveRefiner
-from .training_data import sha256_file
 
 MODEL_ID = "charactr/vocos-mel-24khz"
 REVISION = "0feb3fdd929bcd6649e0e7c5a688cf7dd012ef21"
@@ -51,22 +52,35 @@ _ALLOWED_CONFIG = {
 }
 
 
-def validate_model_files(directory: Path) -> dict:
+def _verified_bytes(directory: Path, name: str) -> bytes:
+    size, sha = FILES[name]
+    with (directory / name).open("rb") as stream:
+        data = stream.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+        raise ValueError(f"pinned Vocos file identity mismatch: {name}")
+    return data
+
+
+def _validate_config(raw: bytes) -> dict:
     import yaml
 
-    for name, (size, sha) in FILES.items():
-        path = directory / name
-        if path.stat().st_size != size or sha256_file(path) != sha:
-            raise ValueError(f"pinned Vocos file identity mismatch: {name}")
-    data = yaml.safe_load((directory / "config.yaml").read_bytes())
+    data = yaml.safe_load(raw)
     if data != _ALLOWED_CONFIG:
         raise ValueError("unexpected Vocos configuration classes or arguments")
     return data
 
 
+def validate_model_files(directory: Path) -> dict:
+    config = _verified_bytes(directory, "config.yaml")
+    _verified_bytes(directory, "pytorch_model.bin")
+    return _validate_config(config)
+
+
 def load_vocos(directory: Path) -> nn.Module:
     """Load local verified files exclusively, with no network or code deserialization."""
-    cfg = validate_model_files(directory)
+    config = _verified_bytes(directory, "config.yaml")
+    weights = _verified_bytes(directory, "pytorch_model.bin")
+    cfg = _validate_config(config)
     if version("vocos") != VOCOS_RELEASE:
         raise ValueError(f"N2C requires Vocos {VOCOS_RELEASE}")
     from vocos import Vocos
@@ -80,7 +94,7 @@ def load_vocos(directory: Path) -> nn.Module:
         ISTFTHead(**cfg["head"]["init_args"]),
     )
     model.load_state_dict(
-        torch.load(directory / "pytorch_model.bin", map_location="cpu", weights_only=True),
+        torch.load(io.BytesIO(weights), map_location="cpu", weights_only=True),
         strict=True,
     )
     if sum(param.numel() for param in model.parameters()) != PARAMETERS:
@@ -95,6 +109,15 @@ class VocosAdapter(nn.Module):
         super().__init__()
         self.official = official.eval().requires_grad_(False)
         self.refiner = refiner
+
+    def train(self, mode: bool = True):
+        if not isinstance(mode, bool):
+            raise ValueError("training mode must be boolean")
+        self.training = mode
+        if self.refiner is not None:
+            self.refiner.train(mode)
+        self.official.eval()
+        return self
 
     def spectrum(self, mel: Tensor) -> Tensor:
         hidden = self.official.backbone(mel)

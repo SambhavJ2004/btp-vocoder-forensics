@@ -2,6 +2,8 @@
 
 import argparse
 import csv
+import hashlib
+import io
 import random
 from pathlib import Path
 
@@ -90,14 +92,19 @@ def load_pair(root: Path, receipt: dict, row: dict, native_and_parity: tuple) ->
         path = root / name
         if not path.resolve().is_relative_to(root.resolve()):
             raise ValueError(f"parent payload escapes evaluation directory: {name}")
-        digest = sha256_file(path)
+        limit = size * np.dtype(np.float32).itemsize + 1024
+        with path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(f"parent array exceeds its approved size: {name}")
+        digest = hashlib.sha256(raw).hexdigest()
         if digest != receipt["native_payload_sha256"][name]:
             raise ValueError(f"parent payload hash mismatch: {name}")
         if digest != row["native_payload_sha256"][label]:
             raise ValueError(f"parent diagnostic hash mismatch: {name}")
         if label == "reference_24k" and digest != native["output_sha256"]:
             raise ValueError(f"parent native manifest hash mismatch: {name}")
-        wave = np.load(path, allow_pickle=False)
+        wave = np.load(io.BytesIO(raw), allow_pickle=False)
         if wave.dtype != np.float32 or wave.shape != (size,) or not np.isfinite(wave).all():
             raise ValueError(f"unexpected parent audio shape, dtype or values: {name}")
         result[label] = wave

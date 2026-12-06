@@ -180,11 +180,34 @@ def metrics(adapter, spectrum, wave, target, reference, base_magnitude) -> dict:
     }
 
 
-def prepare_oracle(parent: Path, timing_path: Path, adapter: VocosAdapter) -> tuple[dict, dict]:
-    receipt, rows, native = load_parent(parent)
+def oracle_timing(timing_path: Path, pins: tuple[str, str] | None) -> dict:
     from .training_config import parse_json
+    from .vocos_listening import SCHEMA as LISTENING_SCHEMA
 
-    timing_receipt = parse_json((timing_path / "listening-receipt.json").read_bytes())
+    path = timing_path / "listening-receipt.json"
+    if pins is None:
+        receipt = parse_json(path.read_bytes())
+    else:
+        receipt = read_pinned_json(path, pins[0])
+        protocol = read_pinned_json(timing_path / "protocol.json", pins[1])
+        if (
+            receipt["protocol_sha256"] != pins[1]
+            or receipt["schema"] != LISTENING_SCHEMA
+            or protocol["schema"] != LISTENING_SCHEMA
+            or protocol["parent_receipt_sha256"] != PARENT_RECEIPT
+        ):
+            raise ValueError("recorded oracle timing protocol differs from the pinned release")
+    return receipt
+
+
+def prepare_oracle(
+    parent: Path,
+    timing_path: Path,
+    adapter: VocosAdapter,
+    timing_pins: tuple[str, str] | None = None,
+) -> tuple[dict, dict]:
+    receipt, rows, native = load_parent(parent)
+    timing_receipt = oracle_timing(timing_path, timing_pins)
     timing_digest = timing_receipt["pair_verification_sha256"]
     timing = read_pinned_json(timing_path / "pair-verification.json", timing_digest)
     if any(not timing[uid]["passed"] for uid in ORACLE_IDS):
@@ -236,6 +259,8 @@ def prepare_oracle(parent: Path, timing_path: Path, adapter: VocosAdapter) -> tu
         "pack_conditions": PACK_CONDITIONS,
         "pack_budget": PACK_BUDGET,
     }
+    if timing_pins is not None:
+        plan["timing_receipt_sha256"], plan["timing_protocol_sha256"] = timing_pins
     return plan, staged
 
 
@@ -382,12 +407,19 @@ def write_table(path: Path, rows: list[dict]) -> None:
 
 
 @torch.inference_mode()
-def execute(parent: Path, timing: Path, model_dir: Path, out: Path) -> dict:
+def execute(
+    parent: Path,
+    timing: Path,
+    model_dir: Path,
+    out: Path,
+    *,
+    timing_pins: tuple[str, str] | None = None,
+) -> dict:
     if any(out.resolve().is_relative_to(p.resolve()) for p in (parent, timing, model_dir)):
         raise ValueError("oracle output must be separate from all source artifacts")
     out.mkdir(parents=True, exist_ok=False)
     adapter = VocosAdapter(load_vocos(model_dir))
-    plan, staged = prepare_oracle(parent, timing, adapter)
+    plan, staged = prepare_oracle(parent, timing, adapter, timing_pins)
     plan["evaluator_sha256"] = sha256_file(Path(__file__))
     plan_sha = write_json(out / "frozen-protocol.json", plan)
     results, packs = [], {}
@@ -436,11 +468,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("parent", "timing", "model", "output"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--record", action="store_true")
+    parser.add_argument("--timing-receipt-sha256")
+    parser.add_argument("--timing-protocol-sha256")
     args = parser.parse_args()
+    pins = (args.timing_receipt_sha256, args.timing_protocol_sha256)
+    if (args.record or any(pins)) and not all(pins):
+        parser.error("recorded oracle runs require independent timing receipt and protocol pins")
     torch.set_num_threads(2)
     torch.set_num_interop_threads(1)
     torch.use_deterministic_algorithms(True)
-    execute(args.parent, args.timing, args.model, args.output)
+    execute(
+        args.parent, args.timing, args.model, args.output, timing_pins=pins if all(pins) else None
+    )
 
 
 if __name__ == "__main__":
