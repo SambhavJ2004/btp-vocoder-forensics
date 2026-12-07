@@ -17,6 +17,8 @@ import torch
 
 from .n3_data import FIT, SELECT, Cache, _bytes, code_hashes, digest, runtime_record
 from .n3_expert import (
+    CAP,
+    GAIN_POLICY,
     WEIGHTS,
     backbone_hashes,
     check_backbone,
@@ -31,7 +33,7 @@ from .n3_expert import (
 from .training_config import canonical_json, finite_number, is_sha256, parse_json
 from .training_device import accelerator_record, training_runtime
 from .vctk_prepare import write_json
-from .vocos_adapter import SAMPLE_RATE
+from .vocos_adapter import MAGNITUDE_CAP, SAMPLE_RATE
 from .vocos_listening import pair_timing
 
 ARMS = ("B", "C")
@@ -148,8 +150,9 @@ def training_spec(config: Config) -> dict:
 
 def protocol_sha256() -> str:
     protocol = {
-        "schema": "vocoroute-n3.1.1-fit-v1",
+        "schema": "vocoroute-n3.2c4-fit-v1",
         "arms": ARMS,
+        "magnitude_gain": {"policy": GAIN_POLICY, "nominal": MAGNITUDE_CAP, "safety_ceiling": CAP},
         "primary": PRIMARY,
         "secondary": SECONDARY,
         "budget_seconds": [INTERNAL_SECONDS, TIMEOUT_SECONDS, GPU_BUDGET_SECONDS, SAVE_SECONDS],

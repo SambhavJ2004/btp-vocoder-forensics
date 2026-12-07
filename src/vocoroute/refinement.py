@@ -90,13 +90,32 @@ class PhaseExpert(nn.Module):
         return torch.stack((LOG_GAIN_LIMIT * gain, PHASE_LIMIT * phase), dim=1)
 
 
-def apply_residual(spectrum: Tensor, residual: Tensor) -> Tensor:
-    """Apply [B, 2, T, 511] in polar residual coordinates on interior bins."""
+def apply_residual(
+    spectrum: Tensor, residual: Tensor, *, magnitude_cap: tuple[float, float] | None = None
+) -> Tensor:
+    """Apply interior polar residuals, optionally with a nominal cap and safety ceiling."""
     expected = (spectrum.shape[0], 2, spectrum.shape[-1], PREDICTED_BINS)
     if residual.shape != expected:
         raise ValueError(f"expected residual shape {expected}")
     gain, phase = residual.transpose(2, 3).unbind(dim=1)
-    interior = spectrum[:, 1:-1] * torch.polar(gain.exp(), phase)
+    base = spectrum[:, 1:-1]
+    scale = gain.exp()
+    if magnitude_cap is None:
+        interior = base * torch.polar(scale, phase)
+    else:
+        nominal, ceiling = magnitude_cap
+        magnitude = base.abs()
+        # Leave all allowed gain available on quiet bins. Magnitudes rounded above the
+        # nominal cap inherit their baseline value when the effective gain is zero.
+        denominator = magnitude.clamp(min=nominal * math.exp(-2 * LOG_GAIN_LIMIT), max=nominal)
+        scale = torch.minimum(scale, nominal / denominator)
+        interior = base * torch.polar(scale, phase)
+        # Complex rotation can round just above the ceiling even at unit scale.
+        # A projection to nominal has the original FP32 safety margin for re-rounding.
+        amplitude = interior.abs()
+        crossed = (magnitude <= ceiling) & (amplitude > ceiling)
+        projected = interior * (nominal / amplitude.clamp_min(nominal))
+        interior = torch.where(crossed, projected, interior)
     return torch.cat((spectrum[:, :1], interior, spectrum[:, -1:]), dim=1)
 
 
@@ -149,9 +168,14 @@ class Refinement(NamedTuple):
 class SelectiveRefiner(nn.Module):
     """A shared expert with a sparse dispatch path and a dense control."""
 
+    _magnitude_cap: tuple[float, float] | None = None
+
     def __init__(self) -> None:
         super().__init__()
         self.expert = PhaseExpert()
+
+    def _apply_residual(self, spectrum: Tensor, residual: Tensor) -> Tensor:
+        return apply_residual(spectrum, residual, magnitude_cap=self._magnitude_cap)
 
     def forward(self, spectrum: Tensor, scores: Tensor | None, k: int) -> Refinement:
         validate_spectrum(spectrum)
@@ -205,7 +229,7 @@ class SelectiveRefiner(nn.Module):
         refined = self.expert(tiles.permute(0, 3, 1, 2).contiguous())
         residual = refined[:, :, HALO:-HALO, HALO:-HALO]
         fused = _fuse(residual, batch, time_tile, freq_tile, batch_size, frames)
-        return apply_residual(spectrum, fused)
+        return self._apply_residual(spectrum, fused)
 
     def dense(self, spectrum: Tensor) -> Tensor:
         """Run one expert call over the shared canvas and keep the valid grid."""
@@ -215,4 +239,4 @@ class SelectiveRefiner(nn.Module):
         time = slice(start_time, start_time + spectrum.shape[-1])
         freq = slice(start_freq, start_freq + PREDICTED_BINS)
         residual = self.expert(_feature_canvas(spectrum))[:, :, time, freq]
-        return apply_residual(spectrum, residual)
+        return self._apply_residual(spectrum, residual)

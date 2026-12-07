@@ -27,6 +27,7 @@ from vocoroute.n3_data import (  # noqa: E402
     write_cache,
 )
 from vocoroute.n3_expert import (  # noqa: E402
+    CAP,
     backbone_hashes,
     check_backbone,
     gradient_contributions,
@@ -46,7 +47,7 @@ from vocoroute.n3_workflow import (  # noqa: E402
     main,
     trained_fp32_parity,
 )
-from vocoroute.refinement import patch_count  # noqa: E402
+from vocoroute.refinement import apply_residual, patch_count  # noqa: E402
 from vocoroute.vctk_prepare import write_json  # noqa: E402
 from vocoroute.vocos_adapter import VocosAdapter, load_vocos  # noqa: E402
 from vocoroute.vocos_feasibility import benchmark_inputs, native_analysis  # noqa: E402
@@ -684,6 +685,20 @@ def test_approval_rejects_tampered_calibration_receipt(approval_files):
         n3_train.FitApproval.load(path, pin, receipt)
 
 
+def test_cap_aware_fit_requires_current_protocol_calibration(cache, adapter, approval_files):
+    examples, _ = cache
+    path, _, receipt, authorization = approval_files
+    historical = "8afed0c518133b4edbadda0a93a5992731376563ef54702e8f72263f935606e3"
+    assert n3_train.protocol_sha256() != historical
+    calibration = json.loads(receipt.read_bytes())
+    pin = write_json(receipt, {**calibration, "protocol_sha256": historical})
+    approval_pin = write_json(path, {**authorization, "calibration_receipt_sha256": pin})
+    approval = n3_train.FitApproval.load(path, approval_pin, receipt)
+    commit = authorization["fit_source"]["commit"]
+    with pytest.raises(ValueError, match="calibration receipt differs"):
+        approval.verify(examples, backbone_hashes(adapter), Config(), commit)
+
+
 def test_fit_entry_rejects_approved_file_with_wrong_active_weights(
     tmp_path, adapter, cache, approval_files, monkeypatch
 ):
@@ -840,6 +855,67 @@ def test_trained_fp32_parity_and_actual_dispatch(adapter, fitted):
     for arm, result in results.items():
         assert result["dispatch_batches"] == [3, 1, patch_count(frames)]
         print(f"FP32 CPU {arm} {result}")
+
+
+@pytest.mark.parametrize("frames", [n3_train.PARITY_FRAMES, n3_train.MAX_FRAMES])
+def test_cap_active_optimizer_update_and_sparse_or_dense_shape(adapter, frames):
+    samples = (frames - 1) * 256
+    _, raw, signal = _example(adapter, _item("near-cap", FIT, samples))
+    spectrum = torch.from_numpy(raw)[None]
+    spectrum[:, 150] = torch.polar(torch.full((frames,), 99.7), torch.arange(frames) * 0.13)
+    target = torch.from_numpy(signal)[None]
+    models = initialize_arms(20260907, CPU)
+    frozen = backbone_hashes(adapter)
+    verify_zero(adapter, spectrum, models)
+    for arm, model in models.items():
+        with torch.no_grad():
+            # Exercise an actively limited gain while others remain trainable.
+            model.expert.head.bias.copy_(torch.tensor([0.5, 0.2]))
+        optimizer = torch.optim.AdamW(model.parameters(), **n3_train.OPTIMIZER)
+        predicted = predict(adapter, spectrum, model)
+        assert predicted.spectrum.shape == (1, 513, frames)
+        assert predicted.wave.shape == (1, samples)
+        if arm == "C":
+            assert (apply_residual(spectrum, predicted.residual).abs() > CAP).any()
+        else:
+            assert predicted.residual[:, 0].count_nonzero() == 0
+        assert not (predicted.spectrum.abs() > CAP).any()
+        value = weighted(losses(adapter, predicted, target))
+        assert value.isfinite()
+        value.backward()
+        assert all(p.grad.isfinite().all() for p in model.parameters())
+        before = model.expert.head.weight.detach().clone()
+        optimizer.step()
+        assert not torch.equal(before, model.expert.head.weight)
+        check_backbone(adapter, frozen, [optimizer])
+
+    if frames == n3_train.PARITY_FRAMES:
+        reports = trained_fp32_parity(adapter, models, spectrum)
+        for result in reports.values():
+            assert result["dispatch_batches"] == [3, 1, patch_count(frames)]
+        print(f"cap-active trained FP32 parity {reports}")
+
+
+def test_cap_boundary_cache_resume_matches_uninterrupted(tmp_path, adapter):
+    plan = _allocation([_item("cap-a", FIT), _item("cap-bb", FIT), _item("cap-dev", SELECT)])
+    records = []
+    for item in plan.items:
+        uid, raw, target = _example(adapter, item)
+        raw[150] = 100.0 + 0j
+        records.append((uid, raw, target))
+    root = tmp_path / "cap-cache"
+    pin = write_cache(root, plan, "train-dev", records, producer=producer_record(adapter))
+    cache = Cache(root, pin, plan, "train-dev")
+    cfg = Config(epochs=2, updates=2)
+    complete = run_matched(cache, adapter, cfg, tmp_path / "full")
+    resume_dir = tmp_path / "resume"
+    paused = run_matched(cache, adapter, cfg, resume_dir, pause=1)
+    assert paused["progress"]["updates"] == 0 and all(paused["pending"].values())
+    resume_pin = json.loads((resume_dir / "run.json").read_text())["checkpoint_payload_sha256"]
+    resumed = run_matched(cache, adapter, cfg, resume_dir, resume_pin=resume_pin)
+    assert resumed["reason"] == "complete" and resumed["progress"]["updates"] == 2
+    for key in ("progress", "models", "optimizers", "pending", "history", "events", "rng"):
+        _equal(resumed[key], complete[key])
 
 
 def test_synthetic_listening_pack_is_blinded_and_hash_verified(tmp_path, adapter):

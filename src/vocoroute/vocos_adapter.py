@@ -18,6 +18,7 @@ SAMPLE_RATE = 24_000
 FFT = 1024
 HOP = 256
 PARAMETERS = 13_531_650
+MAGNITUDE_CAP = 100.0  # Pinned official ISTFTHead magnitude clamp, before complex assembly.
 FILES = {
     "config.yaml": (461, "da9033922f969a47f0c160010226919e59f27761fd5066f3828d46de6650b0fc"),
     "pytorch_model.bin": (
@@ -122,7 +123,7 @@ class VocosAdapter(nn.Module):
     def spectrum(self, mel: Tensor) -> Tensor:
         hidden = self.official.backbone(mel)
         log_magnitude, phase = self.official.head.out(hidden).transpose(1, 2).chunk(2, dim=1)
-        magnitude = torch.clip(torch.exp(log_magnitude), max=1e2)
+        magnitude = torch.clip(torch.exp(log_magnitude), max=MAGNITUDE_CAP)
         return magnitude * (torch.cos(phase) + 1j * torch.sin(phase))
 
     def synthesize(self, spectrum: Tensor) -> Tensor:

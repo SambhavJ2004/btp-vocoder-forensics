@@ -18,15 +18,15 @@ from .refinement import (
     PhaseExpert,
     SelectiveRefiner,
     _feature_canvas,
-    apply_residual,
 )
 from .spectral import validate_spectrum
 from .training_config import SPECTRAL_FLOOR as FLOOR
-from .vocos_adapter import FFT, HOP
+from .vocos_adapter import FFT, HOP, MAGNITUDE_CAP
 from .vocos_feasibility import native_analysis, native_consistency, phase_metrics, waveform_stats
 
 WEIGHTS = {"sc": 1.0, "log_magnitude": 0.5, "time": 0.5, "frequency": 0.5, "residual": 0.01}
-CAP = 100 + 4 * torch.finfo(torch.float32).eps * 100
+CAP = MAGNITUDE_CAP + 4 * torch.finfo(torch.float32).eps * MAGNITUDE_CAP
+GAIN_POLICY = "vocos-native-cap-post-fusion-v1"
 EXPERT_PARAMETERS = 21_098
 
 
@@ -84,6 +84,8 @@ class MaskedExpert(PhaseExpert):
 class DenseExpert(SelectiveRefiner):
     """Use the N1 geometry for dense training and sparse equivalence checks."""
 
+    _magnitude_cap = (MAGNITUDE_CAP, CAP)
+
     def __init__(self, phase_only: bool):
         nn.Module.__init__(self)
         self.expert = MaskedExpert(phase_only)
@@ -95,7 +97,7 @@ class DenseExpert(SelectiveRefiner):
         return output[:, :, t : t + spectrum.shape[-1], f : f + PREDICTED_BINS]
 
     def dense(self, spectrum: Tensor) -> Tensor:
-        return apply_residual(spectrum, self.dense_residual(spectrum))
+        return self._apply_residual(spectrum, self.dense_residual(spectrum))
 
 
 def initialize_arms(seed: int, device: torch.device) -> dict[str, DenseExpert]:
@@ -120,7 +122,9 @@ def predict(adapter, spectrum: Tensor, expert: DenseExpert | None = None) -> Pre
     """Inference API accepts only the base spectrum. Targets are loss inputs."""
     validate_spectrum(spectrum)
     residual = expert.dense_residual(spectrum) if expert is not None else None
-    corrected = spectrum if residual is None else apply_residual(spectrum, residual)
+    # Keep the head proposal for the original residual penalty. Synthesis uses
+    # the effective constraint shared by dense and sparse refinement.
+    corrected = expert._apply_residual(spectrum, residual) if expert is not None else spectrum
     wave = adapter.synthesize(corrected)
     return Prediction(corrected, wave, residual)
 
