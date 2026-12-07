@@ -22,6 +22,7 @@ from .refinement import (
 )
 from .spectral import validate_spectrum
 from .training_config import SPECTRAL_FLOOR as FLOOR
+from .vocos_adapter import FFT, HOP
 from .vocos_feasibility import native_analysis, native_consistency, phase_metrics, waveform_stats
 
 WEIGHTS = {"sc": 1.0, "log_magnitude": 0.5, "time": 0.5, "frequency": 0.5, "residual": 0.01}
@@ -159,10 +160,29 @@ def phase_loss(analyzed: Tensor, target: Tensor, dim: int) -> Tensor:
     return ((1 - delta.real.clamp(-1, 1)) * weights).sum() / weights.sum().clamp_min(FLOOR**2)
 
 
+def _differentiable_native_analysis(waveform: Tensor, adapter) -> Tensor:
+    """Match centered native analysis without the CUDA reflection-pad backward op."""
+    pad = FFT // 2
+    if waveform.ndim not in (1, 2) or waveform.shape[-1] <= pad:
+        raise ValueError(f"N3 reanalysis needs a waveform longer than {pad} samples")
+    left = waveform[..., 1 : pad + 1].flip(-1)
+    right = waveform[..., -pad - 1 : -1].flip(-1)
+    return torch.stft(
+        torch.cat((left, waveform, right), dim=-1),
+        FFT,
+        HOP,
+        window=adapter.official.head.istft.window,
+        center=False,
+        normalized=False,
+        onesided=True,
+        return_complex=True,
+    )
+
+
 def losses(adapter, prediction: Prediction, target: Tensor) -> dict[str, Tensor]:
     if prediction.wave.shape != target.shape or target.shape[0] != 1:
         raise ValueError("N3 loss expects one matched native waveform")
-    analyzed = native_analysis(prediction.wave, adapter)
+    analyzed = _differentiable_native_analysis(prediction.wave, adapter)
     reference = native_analysis(target.detach(), adapter)
     sc, log = magnitude_terms(analyzed, reference)
     gain, phase = prediction.residual.unbind(dim=1)
